@@ -1,0 +1,127 @@
+name: Version bump (reusable)
+
+# Called from each repo's .github/workflows/version-bump.yml.
+# Rule (VERSIONING.md): start at 0.1.0, bump +0.0.1 by default, minor and
+# patch roll over at 9 (3.2.9 -> 3.3.0, 3.9.9 -> 4.0.0).
+
+on:
+  workflow_call:
+    inputs:
+      bump:
+        description: patch (default), minor or major
+        type: string
+        default: patch
+      version:
+        description: Exact X.Y.Z instead of the rule
+        type: string
+        default: ""
+      release-workflows:
+        description: Space-separated workflow files to dispatch on the new tag (they need workflow_dispatch)
+        type: string
+        default: ""
+      create-release:
+        description: Create the GitHub release here (false when a dispatched workflow creates it)
+        type: boolean
+        default: true
+    outputs:
+      tag:
+        value: ${{ jobs.bump.outputs.tag }}
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: version-bump-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - name: Refuse non-default branches
+        if: github.ref_name != github.event.repository.default_branch
+        run: |
+          echo "::error::Run this from ${{ github.event.repository.default_branch }}, not ${{ github.ref_name }}."
+          exit 1
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Get versioning tool
+        uses: actions/checkout@v7
+        with:
+          repository: catduckgnaf/.github
+          path: .versioning-tool
+          sparse-checkout: scripts
+
+      - name: Compute next version
+        id: next
+        env:
+          BUMP: ${{ inputs.bump }}
+          EXACT: ${{ inputs.version }}
+        run: |
+          python3 .versioning-tool/scripts/version.py next --bump "$BUMP" --version "$EXACT" | tee -a "$GITHUB_OUTPUT"
+          eval "$(python3 .versioning-tool/scripts/version.py next --bump "$BUMP" --version "$EXACT")"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists."; exit 1
+          fi
+
+      - name: Update version files
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+          TAG: ${{ steps.next.outputs.tag }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          mapfile -t files < <(python3 .versioning-tool/scripts/version.py apply "$VERSION")
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No version files to change."
+            exit 0
+          fi
+          printf 'Updated: %s\n' "${files[@]}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "${files[@]}"
+          git commit -m "Release $TAG"
+          if ! git push origin "HEAD:refs/heads/$BRANCH"; then
+            echo "::error::$BRANCH is protected, so the bump commit could not be pushed. Merge a PR that sets the version files to $VERSION, then run this again; it tags without committing when the files already match."
+            exit 1
+          fi
+
+      - name: Tag
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
+          echo "### Released $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create GitHub release
+        if: inputs.create-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.next.outputs.tag }}
+          PREV: ${{ steps.next.outputs.previous }}
+        run: |
+          args=(--title "$TAG" --generate-notes --verify-tag)
+          [ -n "$PREV" ] && args+=(--notes-start-tag "$PREV")
+          gh release create "$TAG" "${args[@]}"
+
+      # Tags pushed with GITHUB_TOKEN do not start tag-triggered workflows,
+      # so dispatch them on the tag ref instead (github.ref is the tag there).
+      - name: Dispatch release workflows
+        if: inputs.release-workflows != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.next.outputs.tag }}
+          WORKFLOWS: ${{ inputs.release-workflows }}
+        run: |
+          for wf in $WORKFLOWS; do
+            echo "Dispatching $wf on $TAG"
+            gh workflow run "$wf" --ref "$TAG"
+          done
