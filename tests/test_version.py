@@ -31,6 +31,16 @@ def test_tags():
     except SystemExit:
         pass
 
+def test_stable_boundaries():
+    for old, new in {"1.7.1": "1.7.2", "1.7.9": "1.8.0", "1.9.9": "2.0.0",
+                     "1.7.19": "1.8.0", "1.7.20": "1.8.0"}.items():
+        assert t([old]) == new
+
+def test_beta_tags_are_separate():
+    # A multi-digit beta counter neither carries nor changes the next stable version.
+    assert t(["v1.7.9", "v1.8.0-beta.9", "v1.8.0-beta.10"]) == "v1.8.0"
+    assert t(["v1.7.1", "v1.9.0-beta.12"]) == "v1.7.2"
+
 def test_apply():
     d = tempfile.mkdtemp()
     os.makedirs(f"{d}/custom_components/x"); os.makedirs(f"{d}/addon")
@@ -50,4 +60,4 @@ def test_apply():
     assert apply("1.0.2", d) == []  # idempotent
 
 if __name__ == "__main__":
-    test_rule(); test_tags(); test_apply(); print("all passed")
+    test_rule(); test_tags(); test_stable_boundaries(); test_beta_tags_are_separate(); test_apply(); print("all passed")
